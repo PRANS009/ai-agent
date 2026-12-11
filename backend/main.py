@@ -15,10 +15,33 @@ load_dotenv(Path(__file__).with_name(".env"))
 
 app = FastAPI(title="AI Research Assistant")
 
-origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+DEFAULT_ORIGINS = [
+    "https://ai-agent-sooty-eight.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+
+def get_allowed_origins() -> list[str]:
+    """Builds a deduplicated CORS origin list from ALLOWED_ORIGINS and required defaults."""
+    raw = os.getenv("ALLOWED_ORIGINS", "")
+    configured = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    if "*" in configured:
+        return ["*"]
+    return list(dict.fromkeys([*DEFAULT_ORIGINS, *configured]))
+
+
+allowed_origins = get_allowed_origins()
+allowed_origin_regex = (
+    None
+    if allowed_origins == ["*"]
+    else os.getenv("ALLOWED_ORIGIN_REGEX", r"https://.*\.onrender\.com")
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in origins if o.strip()],
+    allow_origins=allowed_origins,
+    allow_origin_regex=allowed_origin_regex,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -30,17 +53,22 @@ class ResearchRequest(BaseModel):
     topic: str
 
 
+def get_openrouter_key() -> str:
+    """Returns the configured OpenRouter API key without surrounding whitespace."""
+    return os.getenv("OPENROUTER_API_KEY", "").strip()
+
+
 async def ask_llm(role: str, prompt: str) -> str:
     """Calls OpenRouter's free model router if a key is set; otherwise returns a demo response."""
-    openrouter_key = os.getenv("OPENROUTER_API_KEY")
+    openrouter_key = get_openrouter_key()
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
         if openrouter_key:
             r = await client.post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={
                     "Authorization": f"Bearer {openrouter_key}",
-                    "HTTP-Referer": "http://localhost:5173",
+                    "HTTP-Referer": os.getenv("OPENROUTER_REFERER", "https://ai-agent-sooty-eight.vercel.app"),
                     "X-Title": "AI Research Assistant",
                 },
                 json={
@@ -57,7 +85,8 @@ async def ask_llm(role: str, prompt: str) -> str:
                 except ValueError:
                     detail = r.text
                 raise RuntimeError(f"OpenRouter API returned HTTP {r.status_code}: {detail[:1000]}")
-            answer = r.json().get("choices", [{}])[0].get("message", {}).get("content")
+            choices = r.json().get("choices") or []
+            answer = choices[0].get("message", {}).get("content") if choices else None
             if not answer:
                 raise RuntimeError(f"OpenRouter returned no text for the {role} response.")
             return answer
@@ -85,7 +114,7 @@ async def run_agents(job_id: str, topic: str) -> None:
 
         # 3. Writer Agent
         await send("agent_update", {"id": "writer", "status": "running"})
-        if os.getenv("OPENROUTER_API_KEY"):
+        if get_openrouter_key():
             report = await ask_llm(
                 "Report Writer",
                 f"Write a clean Markdown report on '{topic}' using:\n{notes}\n\n{analysis}",
@@ -106,9 +135,21 @@ async def run_agents(job_id: str, topic: str) -> None:
         await q.put(None)
 
 
+@app.get("/")
+async def root():
+    return {
+        "service": "AI Research Assistant",
+        "status": "ok",
+        "health": "/health",
+    }
+
+
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "mode": "live" if get_openrouter_key() else "demo",
+    }
 
 
 @app.post("/api/research")
@@ -135,4 +176,11 @@ async def stream_research(job_id: str):
         finally:
             jobs.pop(job_id, None)
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

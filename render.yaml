@@ -11,7 +11,7 @@ services:
       - key: OPENROUTER_API_KEY
         sync: false
       - key: ALLOWED_ORIGINS
-        value: "*"
+        value: "https://ai-agent-sooty-eight.vercel.app,http://localhost:5173,http://127.0.0.1:5173"
 
   - type: web
     name: ai-agent-frontend

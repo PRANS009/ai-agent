@@ -1,5 +1,5 @@
-import { useState } from "react";
-import api, { API_BASE_URL } from "./api";
+import { useEffect, useRef, useState } from "react";
+import api, { API_BASE_URL, formatApiError } from "./api";
 import TopicForm from "./components/TopicForm";
 import AgentStatus from "./components/AgentStatus";
 import ReportView from "./components/ReportView";
@@ -15,8 +15,18 @@ export default function App() {
   const [report, setReport] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const sseRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      sseRef.current?.close();
+    };
+  }, []);
 
   const startResearch = async (topic) => {
+    sseRef.current?.close();
+    sseRef.current = null;
+
     setLoading(true);
     setReport("");
     setError("");
@@ -24,36 +34,66 @@ export default function App() {
 
     try {
       const { data } = await api.post("/api/research", { topic });
-      const sse = new EventSource(`${API_BASE_URL}/api/research/${data.job_id}/stream`);
+      if (!data?.job_id) {
+        throw new Error("Backend did not return a research job ID.");
+      }
+
+      const sse = new EventSource(`${API_BASE_URL}/api/research/${encodeURIComponent(data.job_id)}/stream`);
+      sseRef.current = sse;
+      let streamFinished = false;
+
+      const closeStream = () => {
+        streamFinished = true;
+        sse.close();
+        if (sseRef.current === sse) {
+          sseRef.current = null;
+        }
+      };
 
       sse.addEventListener("agent_update", (e) => {
-        const update = JSON.parse(e.data);
-        setAgents((prev) =>
-          prev.map((a) => (a.id === update.id ? { ...a, status: update.status } : a))
-        );
+        try {
+          const update = JSON.parse(e.data);
+          setAgents((prev) =>
+            prev.map((a) => (a.id === update.id ? { ...a, status: update.status } : a))
+          );
+        } catch {
+          // Ignore malformed progress events.
+        }
       });
 
       sse.addEventListener("completed", (e) => {
-        setReport(JSON.parse(e.data).report);
-        setLoading(false);
-        sse.close();
+        try {
+          const payload = JSON.parse(e.data);
+          setReport(payload.report || "");
+        } catch {
+          setError("Received an invalid report payload from the backend.");
+        } finally {
+          setLoading(false);
+          closeStream();
+        }
       });
 
       sse.addEventListener("error_event", (e) => {
-        const payload = JSON.parse(e.data);
-        setError(payload.message || "Research failed. Check the backend logs.");
+        let message = "Research failed. Check the backend logs.";
+        try {
+          const payload = JSON.parse(e.data);
+          message = payload.message || message;
+        } catch {
+          // Keep default error message if payload is not JSON.
+        }
+        setError(message);
         setLoading(false);
-        sse.close();
+        closeStream();
       });
 
       sse.onerror = () => {
+        if (streamFinished) return;
         setError("Lost connection to the backend while generating the report.");
         setLoading(false);
-        sse.close();
+        closeStream();
       };
     } catch (e) {
-      const detail = e.response?.data?.detail;
-      setError(typeof detail === "string" ? detail : e.message || "Could not start research.");
+      setError(formatApiError(e));
       setLoading(false);
     }
   };
