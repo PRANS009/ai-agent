@@ -2,9 +2,15 @@ import axios from "axios";
 
 const PRODUCTION_API_URL = "https://ai-agent-1-tbby.onrender.com";
 const configuredApiUrl = (import.meta.env.VITE_API_URL || "").trim();
+const isLocalConfiguredUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(configuredApiUrl);
+const isLocalBrowserHost =
+  typeof window !== "undefined" &&
+  /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+const effectiveConfiguredUrl =
+  import.meta.env.PROD && isLocalConfiguredUrl && !isLocalBrowserHost ? "" : configuredApiUrl;
 const fallbackApiUrl = import.meta.env.DEV ? "http://localhost:8000" : PRODUCTION_API_URL;
 
-export const API_BASE_URL = (configuredApiUrl || fallbackApiUrl).replace(/\/+$/, "");
+export const API_BASE_URL = (effectiveConfiguredUrl || fallbackApiUrl).replace(/\/+$/, "");
 
 const api = axios.create({
   baseURL: API_BASE_URL,
